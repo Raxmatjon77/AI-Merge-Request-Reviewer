@@ -1,21 +1,60 @@
 import type { ChangedFile, ProcessedDiff } from '../types/index.js'
 import { config } from '../config/index.js'
+import { logger } from '../utils/logger.js'
 
 const SKIP_PATTERNS: Array<RegExp> = [
   /^package-lock\.json$/,
   /^yarn\.lock$/,
   /^pnpm-lock\.yaml$/,
+  /^bun\.lockb$/,
   /\.min\.js$/,
   /\.min\.css$/,
   /\.map$/,
+  /\.snap$/,
+  /\.fixture\./,
+  /(^|\/)fixtures?\//,
   /^dist\//,
   /^build\//,
   /^\.next\//,
+  /^coverage\//,
   /^__pycache__\//,
+  /(^|\/)__snapshots__\//,
   /\.generated\.ts$/,
+  /\.generated\.js$/,
   /\.pb\.go$/,
   /\.pb\.ts$/,
 ]
+
+const SOURCE_EXTENSIONS = [
+  '.ts',
+  '.tsx',
+  '.js',
+  '.jsx',
+  '.mjs',
+  '.cjs',
+  '.vue',
+  '.svelte',
+  '.go',
+  '.rs',
+  '.py',
+  '.java',
+  '.kt',
+  '.cs',
+  '.php',
+  '.rb',
+]
+
+const CONFIG_FILENAMES = new Set([
+  'package.json',
+  'tsconfig.json',
+  'vite.config.ts',
+  'vite.config.js',
+  'webpack.config.js',
+  'next.config.js',
+  'eslint.config.js',
+  'Dockerfile',
+  'docker-compose.yml',
+])
 
 function shouldSkip(filename: string): boolean {
   return SKIP_PATTERNS.some((p) => p.test(filename))
@@ -35,11 +74,49 @@ function isTestFile(filename: string): boolean {
   )
 }
 
+function isDocFile(filename: string): boolean {
+  return (
+    filename.endsWith('.md') ||
+    filename.endsWith('.mdx') ||
+    filename.startsWith('docs/') ||
+    filename.includes('/docs/')
+  )
+}
+
+function isMigrationFile(filename: string): boolean {
+  return filename.includes('migration') || filename.includes('/migrations/')
+}
+
+function isConfigFile(filename: string): boolean {
+  const basename = filename.split('/').at(-1) ?? filename
+  return CONFIG_FILENAMES.has(basename) || filename.startsWith('.github/workflows/')
+}
+
+function isSourceFile(filename: string): boolean {
+  return SOURCE_EXTENSIONS.some((ext) => filename.endsWith(ext))
+}
+
+function getPriorityBucket(filename: string): number {
+  if (isMigrationFile(filename)) return 0
+  if (isConfigFile(filename)) return 1
+  if (isSourceFile(filename) && !isTestFile(filename)) return 2
+  if (isTestFile(filename)) return 3
+  if (isDocFile(filename)) return 4
+  return 5
+}
+
+function formatOmittedSummary(omittedFiles: string[]): string {
+  const shown = omittedFiles.slice(0, 8)
+  const suffix = omittedFiles.length > shown.length ? `, +${omittedFiles.length - shown.length} more` : ''
+  return `${omittedFiles.length} files omitted: ${shown.join(', ')}${suffix}`
+}
+
 export async function processDiff(
   rawDiff: string,
   changedFiles: ChangedFile[],
 ): Promise<ProcessedDiff> {
   const maxTokens = config.claude.maxDiffTokens
+  const reviewMode = config.claude.reviewMode
 
   // Split raw diff into per-file sections
   const fileSections = splitDiffByFile(rawDiff)
@@ -50,11 +127,15 @@ export async function processDiff(
     .filter((f) => shouldSkip(f.filename))
     .map((f) => f.filename)
 
-  // Sort: non-test files first, then by most changed lines
   const sorted = [...eligible].sort((a, b) => {
-    const aIsTest = isTestFile(a.filename) ? 1 : 0
-    const bIsTest = isTestFile(b.filename) ? 1 : 0
-    if (aIsTest !== bIsTest) return aIsTest - bIsTest
+    if (reviewMode === 'balanced') {
+      const priorityDiff = getPriorityBucket(a.filename) - getPriorityBucket(b.filename)
+      if (priorityDiff !== 0) return priorityDiff
+    } else {
+      const aIsTest = isTestFile(a.filename) ? 1 : 0
+      const bIsTest = isTestFile(b.filename) ? 1 : 0
+      if (aIsTest !== bIsTest) return aIsTest - bIsTest
+    }
     return b.additions + b.deletions - (a.additions + a.deletions)
   })
 
@@ -83,13 +164,13 @@ export async function processDiff(
 
   let content = includedSections.join('\n')
   if (isTruncated) {
-    content += `\n\n[TRUNCATED: ${omittedFiles.length} files omitted due to size limit: ${omittedFiles.join(', ')}]`
+    content += `\n\n[TRUNCATED: ${formatOmittedSummary(omittedFiles)}]`
   }
 
   const totalAdditions = changedFiles.reduce((s, f) => s + f.additions, 0)
   const totalDeletions = changedFiles.reduce((s, f) => s + f.deletions, 0)
 
-  return {
+  const processed = {
     content,
     totalFiles: changedFiles.length,
     includedFiles: includedFilenames.size,
@@ -99,6 +180,17 @@ export async function processDiff(
     omittedFiles,
     estimatedTokens: estimateTokens(content),
   }
+
+  logger.info('Processed diff token budget', {
+    reviewMode,
+    maxTokens,
+    estimatedTokens: processed.estimatedTokens,
+    totalFiles: processed.totalFiles,
+    includedFiles: processed.includedFiles,
+    omittedFiles: processed.omittedFiles.length,
+  })
+
+  return processed
 }
 
 function splitDiffByFile(rawDiff: string): Map<string, string> {

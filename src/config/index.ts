@@ -24,7 +24,9 @@ export const config = {
   },
   claude: {
     timeoutMs:        Number(process.env.CLAUDE_TIMEOUT_MS)  || 120_000,
-    maxDiffTokens:    Number(process.env.MAX_DIFF_TOKENS)     || 12_000,
-    maxContextTokens: Number(process.env.MAX_CONTEXT_TOKENS)  || 3_000,
+    maxDiffTokens:    Number(process.env.MAX_DIFF_TOKENS)     || 5_000,
+    maxContextTokens: Number(process.env.MAX_CONTEXT_TOKENS)  || 1_000,
+    reviewMode:       process.env.REVIEW_MODE                 || 'balanced',
+    retryOnInvalidJson: process.env.CLAUDE_RETRY_ON_INVALID_JSON === 'true',
   },
 }

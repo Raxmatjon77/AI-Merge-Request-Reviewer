@@ -64,28 +64,45 @@ function compileContext(files: ContextFile[]): ProjectContext {
     return a.tokenEstimate - b.tokenEstimate
   })
 
-  const included: ContextFile[] = []
-  let remaining = budget
+  let included: ContextFile | null = null
 
   for (const file of sorted) {
-    if (file.tokenEstimate <= remaining) {
-      included.push(file)
-      remaining -= file.tokenEstimate
-    } else {
-      logger.debug('Context file skipped — over budget', {
-        path: file.path,
-        tokens: file.tokenEstimate,
-        remainingBudget: remaining,
-      })
+    if (!included && file.tokenEstimate <= budget) {
+      included = file
+      continue
     }
+
+    logger.debug('Context file skipped', {
+      path: file.path,
+      tokens: file.tokenEstimate,
+      reason: included ? 'single-context-file-limit' : 'over-budget',
+      budget,
+    })
   }
 
-  const compiled = included.map((f) => `### ${f.path}\n\n${f.content}`).join('\n\n---\n\n')
+  if (!included) {
+    logger.info('No project context file fit token budget', {
+      budget,
+      foundFiles: files.length,
+      smallestFileTokens: Math.min(...files.map((file) => file.tokenEstimate)),
+    })
+
+    return { files: [], compiled: '', totalTokens: 0, truncated: files.length > 0 }
+  }
+
+  const compiled = `### ${included.path}\n\n${included.content}`
+
+  logger.info('Compiled project context', {
+    file: included.path,
+    totalTokens: included.tokenEstimate,
+    budget,
+    skippedFiles: files.length - 1,
+  })
 
   return {
-    files: included,
+    files: [included],
     compiled,
-    totalTokens: budget - remaining,
-    truncated: included.length < files.length,
+    totalTokens: included.tokenEstimate,
+    truncated: files.length > 1,
   }
 }

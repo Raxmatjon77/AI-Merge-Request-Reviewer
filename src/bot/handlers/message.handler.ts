@@ -38,6 +38,9 @@ function mapErrorToUserMessage(err: unknown): string {
   if (err instanceof TimeoutError) {
     return 'Claude Code took too long. Try again or check a smaller PR.'
   }
+  if (err instanceof Error && err.message.includes('Not logged in')) {
+    return 'Claude Code is not logged in. Run Claude Code login on this machine, then retry.'
+  }
   return 'Something went wrong. Check bot logs.'
 }
 

@@ -1,4 +1,6 @@
 import { spawn } from 'child_process'
+import { readFile } from 'fs/promises'
+import { tmpdir } from 'os'
 import { writeTempFile, removeTempFile } from '../utils/temp.js'
 import { logger } from '../utils/logger.js'
 import { TimeoutError } from '../types/index.js'
@@ -11,51 +13,30 @@ function buildPrompt(prDetails: PRDetails, diff: ProcessedDiff, context: Project
     ? '\nYour previous response was not valid JSON. Return ONLY the JSON object, nothing else.\n'
     : ''
 
-  return `${retryNote}You are a senior code reviewer with full knowledge of this project's rules and architecture.
+  return `${retryNote}Review this PR for blocking correctness, security, performance, and project-rule issues. Be concise.
 
-${context.compiled ? `## Project Rules & Conventions
+${context.compiled ? `Project rules:
 
 ${context.compiled}
 
 ---
 
-` : ''}## Pull Request Information
+` : ''}PR:
 Title: ${prDetails.title}
 Author: ${prDetails.author}
 Branch: ${prDetails.headBranch} → ${prDetails.baseBranch}
-Description: ${prDetails.description || 'No description provided'}
 Stats: ${diff.totalFiles} files changed, +${prDetails.additions} -${prDetails.deletions}
-${diff.isTruncated ? `Note: Diff was truncated. Omitted files: ${diff.omittedFiles.join(', ')}` : ''}
+${diff.isTruncated ? `Diff truncated: ${diff.omittedFiles.length} files omitted.` : ''}
 
----
-
-## Diff
+Diff:
 ${diff.content}
 
----
-
-## Review Instructions
-
-Evaluate on TWO layers:
-
-1. **Technical correctness** — bugs, security issues, performance problems, type safety, edge cases
-2. **Project rule compliance** — does this code follow the conventions and architecture defined
-   in the Project Rules section above?
-
-For project rule violations:
-- Set "type" to "project_rule"
-- Set "rule" to the exact rule or line from the project context that was violated
-- Severity: explicit prohibition in CLAUDE.md → "critical", convention → "major", suggestion → "minor"
-
-If no project context was provided, set "projectRulesChecked" to false and review based on
-general engineering best practices only.
-
-Return ONLY a valid JSON object — no markdown, no explanation, no backticks:
+Return only JSON. Summary and suggestions must be one short sentence. Include only blocking or clearly useful issues. projectRulesChecked is ${context.compiled ? 'true' : 'false'}.
 {
   "verdict": "APPROVE" | "REQUEST_CHANGES" | "NEEDS_DISCUSSION",
   "score": <integer 1-10>,
-  "summary": "<2-3 sentences: what this PR does and overall quality>",
-  "projectRulesChecked": <true if project context was provided and applied, false otherwise>,
+  "summary": "<one short sentence>",
+  "projectRulesChecked": ${context.compiled ? 'true' : 'false'},
   "issues": [
     {
       "severity": "critical" | "major" | "minor",
@@ -63,19 +44,31 @@ Return ONLY a valid JSON object — no markdown, no explanation, no backticks:
       "file": "<filename or 'general'>",
       "line": <number or null>,
       "rule": "<exact rule from CLAUDE.md that was violated, or null>",
-      "title": "<short issue title>",
-      "description": "<specific explanation with suggested fix>"
+      "title": "<short headline>",
+      "description": "<1-2 short sentences with impact first>"
     }
   ],
-  "positives": ["<thing done well>"],
-  "suggestions": ["<optional improvement not worth blocking the PR>"]
+  "positives": [],
+  "suggestions": ["<short non-blocking improvement>"]
 }`
+}
+
+function estimateTokens(content: string): number {
+  return Math.ceil(content.length / 4)
 }
 
 function extractJson(raw: string): string {
   const fenceMatch = raw.match(/```(?:json)?\s*([\s\S]*?)```/)
   if (fenceMatch) return fenceMatch[1]!.trim()
-  return raw.trim()
+
+  const trimmed = raw.trim()
+  const firstBrace = trimmed.indexOf('{')
+  const lastBrace = trimmed.lastIndexOf('}')
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    return trimmed.slice(firstBrace, lastBrace + 1)
+  }
+
+  return trimmed
 }
 
 function validateReviewResult(parsed: unknown): parsed is ReviewResult {
@@ -94,9 +87,14 @@ function validateReviewResult(parsed: unknown): parsed is ReviewResult {
 }
 
 async function spawnClaude(promptPath: string, timeoutMs: number): Promise<string> {
+  const prompt = await readFile(promptPath, 'utf-8')
+
   return new Promise<string>((resolve, reject) => {
-    const proc = spawn('claude', ['--print', '--dangerously-skip-permissions', '-p', promptPath], {
-      env: { ...process.env },
+    const { ANTHROPIC_API_KEY: _apiKey, ...envWithoutKey } = process.env
+    const proc = spawn('claude', ['--print', '--dangerously-skip-permissions'], {
+      env: envWithoutKey,
+      cwd: tmpdir(),
+      stdio: ['pipe', 'pipe', 'pipe'],
     })
 
     let stdout = ''
@@ -128,7 +126,8 @@ async function spawnClaude(promptPath: string, timeoutMs: number): Promise<strin
       if (code === 0) {
         resolve(stdout.trim())
       } else {
-        reject(new Error(`Claude exited with code ${code}. stderr: ${stderr.slice(0, 300)}`))
+        const output = [stderr, stdout].map((value) => value.trim()).filter(Boolean).join('\n')
+        reject(new Error(`Claude exited with code ${code}. output: ${output.slice(0, 500) || 'no output'}`))
       }
     })
 
@@ -138,6 +137,8 @@ async function spawnClaude(promptPath: string, timeoutMs: number): Promise<strin
         reject(new Error(`Failed to spawn claude: ${err.message}`))
       }
     })
+
+    proc.stdin.end(prompt)
   })
 }
 
@@ -149,6 +150,7 @@ export async function reviewWithClaude(
   const cacheKey = buildCacheKey(prDetails.url, diff, context)
   const cached = getCached(cacheKey)
   if (cached) return cached
+  logger.info('Cache miss — running Claude subprocess', { key: cacheKey })
 
   const timeoutMs = config.claude.timeoutMs
   let promptPath: string | null = null
@@ -156,6 +158,14 @@ export async function reviewWithClaude(
   try {
     // First attempt
     const prompt = buildPrompt(prDetails, diff, context, false)
+    logger.info('Claude prompt token estimate', {
+      estimatedTokens: estimateTokens(prompt),
+      diffTokens: diff.estimatedTokens,
+      contextTokens: context.totalTokens,
+      includedFiles: diff.includedFiles,
+      omittedFiles: diff.omittedFiles.length,
+      retryOnInvalidJson: config.claude.retryOnInvalidJson,
+    })
     promptPath = await writeTempFile(prompt)
 
     let raw: string
@@ -173,13 +183,18 @@ export async function reviewWithClaude(
     try {
       parsed = JSON.parse(jsonStr)
     } catch {
-      logger.warn('First Claude response was not valid JSON, retrying...')
+      logger.warn('Claude response was not valid JSON')
       parsed = null
     }
 
     if (validateReviewResult(parsed)) {
       setCached(cacheKey, parsed)
       return parsed
+    }
+
+    if (!config.claude.retryOnInvalidJson) {
+      logger.warn('Skipping Claude JSON retry to save tokens')
+      return buildFallback(typeof raw === 'string' ? raw.slice(0, 500) : 'Review could not be parsed.')
     }
 
     // Retry with hint
